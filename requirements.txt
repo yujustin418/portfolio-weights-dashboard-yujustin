@@ -3,7 +3,7 @@ yfinance
 pandas
 numpy
 cvxpy
-hmmlearn.hmm
+hmmlearn
 sklearn.preprocessing
 plotly.express
 matplotlib.pyplot
