@@ -47,7 +47,7 @@ index_tickers = {
 index_data = yf.download(list(index_tickers.values()), period="15y")['Close']
 
 # Step 2: Resample to calendar month-end
-index_monthly = index_data.resample('M').last()
+index_monthly = index_data.resample('ME').last()
 
 # Step 3: Rename columns to friendly names
 index_monthly.columns = index_tickers.keys()
