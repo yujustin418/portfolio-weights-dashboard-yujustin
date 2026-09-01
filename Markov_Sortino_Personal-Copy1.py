@@ -144,9 +144,11 @@ for i in range(12, len(df)):  # Start after 12 months to ensure sufficient data
     final_weights = regime_probs[1] * weights_bear + regime_probs[0] * weights_bull
 
     # Store results
-    weight_series = pd.Series(0, index=return_cols)  # Default weights set to zero for all assets
-    weight_series[available_assets] = final_weights  # Assign optimized weights for available assets
-    optimized_weights.append(weight_series)
+    weight_series = pd.Series(
+        final_weights,
+        index=available_assets,
+        dtype=float
+    ).reindex(return_cols, fill_value=0.0)
     dates.append(end_date)  # Append corresponding date
 
 # Create final dataframe with optimized weights
