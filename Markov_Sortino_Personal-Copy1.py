@@ -14,6 +14,8 @@ etfs = {
     "ABF Singapore Bond Index Fd": "A35.SI",
 }
 
+tickers = list(etfs.values())
+
 # ---------------------------------------
 # ETFs
 # ---------------------------------------
