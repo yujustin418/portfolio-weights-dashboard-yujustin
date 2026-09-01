@@ -149,6 +149,7 @@ for i in range(12, len(df)):  # Start after 12 months to ensure sufficient data
         index=available_assets,
         dtype=float
     ).reindex(return_cols, fill_value=0.0)
+    optimized_weights.append(weight_series)
     dates.append(end_date)  # Append corresponding date
 
 # Create final dataframe with optimized weights
