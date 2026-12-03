@@ -28,6 +28,19 @@ list_indices = list(etfs.keys())
 
 
 # ============================================
+# PARAMETERS
+# ============================================
+
+LOOKBACK = 12
+GAMMA = 1.0
+N_REGIMES = 2
+
+# No individual ETF allocation caps.
+# No minimum ETF allocations.
+# No short selling.
+
+
+# ============================================
 # DOWNLOAD ETF DATA
 # ============================================
 
@@ -49,15 +62,19 @@ monthly = monthly.rename(columns={
 
 monthly = monthly.reindex(columns=list_indices)
 
+# Fill missing monthly prices only after an ETF's
+# first available price.
+monthly = monthly.ffill()
+
 # Calculate monthly returns
-# IMPORTANT: Do not drop rows with missing VXUS data
 returns = monthly.pct_change(fill_method=None)
 
 returns = returns.replace(
     [np.inf, -np.inf], np.nan
 )
 
-# Only remove rows where ALL ETFs are unavailable
+# Retain historical observations even if VXUS
+# does not yet have available data.
 returns = returns.dropna(how="all")
 
 
@@ -65,13 +82,8 @@ returns = returns.dropna(how="all")
 # DOWNLOAD VIX AND SPX DATA
 # ============================================
 
-index_tickers = {
-    "VIX": "^VIX",
-    "SPX": "^GSPC"
-}
-
 index_data = yf.download(
-    list(index_tickers.values()),
+    ["^VIX", "^GSPC"],
     period="15y",
     interval="1d",
     auto_adjust=False,
@@ -85,9 +97,9 @@ index_monthly = index_monthly.rename(columns={
     "^GSPC": "SPX"
 })
 
-# Calculate log returns
 vix_spx_df = pd.DataFrame(index=index_monthly.index)
 
+# Log returns
 vix_spx_df["VIX_Returns"] = np.log(
     index_monthly["VIX"] /
     index_monthly["VIX"].shift(1)
@@ -107,9 +119,6 @@ vix_spx_df = vix_spx_df.replace(
 # COMBINE DATASETS
 # ============================================
 
-# Keep all available ETF observations.
-# Only require VIX and SPX data for HMM.
-
 df = vix_spx_df.join(
     returns,
     how="inner"
@@ -119,7 +128,6 @@ df = df.replace(
     [np.inf, -np.inf], np.nan
 )
 
-# Drop rows only when market indicators are missing
 df = df.dropna(
     subset=["VIX_Returns", "SPX_Returns"]
 )
@@ -130,18 +138,18 @@ if len(df) < 24:
 
 
 # ============================================
-# DATA AVAILABILITY CHECK
+# DATA AVAILABILITY
 # ============================================
 
 st.subheader("Historical Data Availability")
 
 availability = pd.DataFrame({
-    "Available Monthly Returns": returns.count(),
-    "First Available Return": [
+    "Available Returns": returns.count(),
+    "First Available": [
         returns[col].first_valid_index()
         for col in list_indices
     ],
-    "Latest Available Return": [
+    "Latest Available": [
         returns[col].last_valid_index()
         for col in list_indices
     ]
@@ -149,7 +157,7 @@ availability = pd.DataFrame({
 
 st.dataframe(availability)
 
-st.write("Total HMM observations:", len(df))
+st.write("HMM observations:", len(df))
 
 
 # ============================================
@@ -162,16 +170,14 @@ features_scaled = scaler.fit_transform(
     df[["VIX_Returns", "SPX_Returns"]]
 )
 
-n_regimes = 2
-
 best_hmm = None
 best_score = -np.inf
 
-# Multiple initialisations
+# Multiple initialisations for stability
 for seed in range(10):
 
     model = GaussianHMM(
-        n_components=n_regimes,
+        n_components=N_REGIMES,
         covariance_type="diag",
         n_iter=1000,
         tol=1e-4,
@@ -190,6 +196,9 @@ for seed in range(10):
         transition_matrix = model.transmat_
 
         if not np.all(np.isfinite(transition_matrix)):
+            continue
+
+        if np.any(transition_matrix < 0):
             continue
 
         if not np.allclose(
@@ -212,29 +221,71 @@ for seed in range(10):
 
 if best_hmm is None:
 
-    st.error(
-        "HMM failed to produce a valid model. "
-        "Check the input data."
-    )
-
+    st.error("HMM failed to produce a valid model.")
     st.stop()
-
 
 hmm = best_hmm
 
-# Predict market regimes
-df["Regime"] = hmm.predict(features_scaled)
+trans_mat = hmm.transmat_
 
-# Regime probabilities
-regime_probabilities = hmm.predict_proba(features_scaled)
 
-# Identify bull and bear regimes
+# ============================================
+# FILTERED REGIME PROBABILITIES
+# ============================================
+
+def calculate_filtered_probabilities(model, X):
+
+    log_emissions = model._compute_log_likelihood(X)
+
+    probabilities = []
+
+    posterior = None
+
+    for i in range(len(X)):
+
+        # Predict current state using previous state
+        if posterior is None:
+            prior = model.startprob_.copy()
+        else:
+            prior = posterior @ model.transmat_
+
+        # Calculate current observation likelihood
+        log_likelihood = log_emissions[i]
+
+        likelihood = np.exp(
+            log_likelihood - np.max(log_likelihood)
+        )
+
+        posterior = prior * likelihood
+
+        total = posterior.sum()
+
+        if total <= 0 or not np.isfinite(total):
+            posterior = prior / prior.sum()
+        else:
+            posterior /= total
+
+        probabilities.append(posterior.copy())
+
+    return np.asarray(probabilities)
+
+
+filtered_probabilities = calculate_filtered_probabilities(
+    hmm,
+    features_scaled
+)
+
+# Assign regime based on filtered probabilities
+df["Regime"] = np.argmax(
+    filtered_probabilities,
+    axis=1
+)
+
+# Identify bull and bear states
 regime_spx_returns = df.groupby("Regime")["SPX_Returns"].mean()
 
 bull_regime = regime_spx_returns.idxmax()
 bear_regime = regime_spx_returns.idxmin()
-
-trans_mat = hmm.transmat_
 
 
 # ============================================
@@ -243,7 +294,7 @@ trans_mat = hmm.transmat_
 
 def optimize_sortino(
     historical_returns,
-    gamma=1.0,
+    gamma=GAMMA,
     target=0.0
 ):
 
@@ -253,12 +304,15 @@ def optimize_sortino(
 
     mu = historical_returns.mean().values
 
+    # Expected portfolio return
     portfolio_return = mu @ w
 
+    # Historical portfolio returns
     historical_portfolio_returns = (
         historical_returns.values @ w
     )
 
+    # Downside deviation
     downside_returns = cp.pos(
         target - historical_portfolio_returns
     )
@@ -268,26 +322,40 @@ def optimize_sortino(
         / np.sqrt(len(historical_returns))
     )
 
+    # Return minus downside risk
     objective = cp.Maximize(
         portfolio_return - gamma * downside_risk
     )
+
+    # ========================================
+    # UNRESTRICTED ASSET ALLOCATION
+    # ========================================
 
     constraints = [
         cp.sum(w) == 1,
         w >= 0
     ]
 
-    problem = cp.Problem(objective, constraints)
+    problem = cp.Problem(
+        objective,
+        constraints
+    )
 
     try:
 
         problem.solve(
             solver=cp.SCS,
-            max_iters=10000,
-            eps=1e-6
+            max_iters=20000,
+            eps=1e-7
         )
 
-        if w.value is not None:
+        if (
+            w.value is not None
+            and problem.status in [
+                cp.OPTIMAL,
+                cp.OPTIMAL_INACCURATE
+            ]
+        ):
 
             result = np.maximum(w.value, 0)
 
@@ -297,7 +365,7 @@ def optimize_sortino(
     except cp.error.SolverError:
         pass
 
-    # Equal-weight fallback
+    # Equal-weight fallback if optimization fails
     return np.ones(n) / n
 
 
@@ -309,20 +377,18 @@ optimized_weights = []
 dates = []
 portfolio_return_list = []
 
-for i in range(12, len(df)):
+for i in range(LOOKBACK, len(df)):
 
     # Previous 12 months only
-    training_data = df.iloc[i-12:i]
+    training_data = df.iloc[i-LOOKBACK:i]
 
     asset_history = training_data[list_indices]
 
-    # Only include ETFs with a complete 12-month
-    # historical return window.
+    # Include only assets with 12 valid monthly returns
     available_assets = asset_history.columns[
-        asset_history.notna().sum() >= 12
+        asset_history.notna().sum() >= LOOKBACK
     ]
 
-    # If no assets have sufficient history, skip
     if len(available_assets) == 0:
         continue
 
@@ -330,11 +396,11 @@ for i in range(12, len(df)):
         available_assets
     ].dropna()
 
-    if len(rolling_data) < 12:
+    if len(rolling_data) < LOOKBACK:
         continue
 
     # ========================================
-    # BULL AND BEAR OPTIMIZATION
+    # SEPARATE MARKET REGIMES
     # ========================================
 
     historical_regimes = training_data.loc[
@@ -349,7 +415,10 @@ for i in range(12, len(df)):
         historical_regimes == bear_regime
     ]
 
-    # Bull portfolio
+    # ========================================
+    # BULL OPTIMIZATION
+    # ========================================
+
     if len(bull_data) >= 3:
 
         weights_bull = optimize_sortino(bull_data)
@@ -358,7 +427,10 @@ for i in range(12, len(df)):
 
         weights_bull = optimize_sortino(rolling_data)
 
-    # Bear portfolio
+    # ========================================
+    # BEAR OPTIMIZATION
+    # ========================================
+
     if len(bear_data) >= 3:
 
         weights_bear = optimize_sortino(bear_data)
@@ -368,26 +440,23 @@ for i in range(12, len(df)):
         weights_bear = optimize_sortino(rolling_data)
 
     # ========================================
-    # REGIME PROBABILITIES
+    # REGIME PROBABILITY WEIGHTING
     # ========================================
 
-    regime_probs = regime_probabilities[i-1]
+    regime_probs = filtered_probabilities[i-1]
 
     bull_probability = regime_probs[bull_regime]
     bear_probability = regime_probs[bear_regime]
 
-    # Probability-weighted allocation
     final_weights = (
         bull_probability * weights_bull
         + bear_probability * weights_bear
     )
 
-    final_weights = (
-        final_weights / final_weights.sum()
-    )
+    final_weights /= final_weights.sum()
 
     # ========================================
-    # ALIGN WEIGHTS WITH ALL THREE ETFs
+    # RESTORE FULL ETF LIST
     # ========================================
 
     weight_series = pd.Series(
@@ -397,25 +466,26 @@ for i in range(12, len(df)):
 
     weight_series.loc[available_assets] = final_weights
 
-    # Current month return
+    # ========================================
+    # APPLY TO FOLLOWING MONTH'S RETURNS
+    # ========================================
+
     current_date = df.index[i]
 
     next_returns = returns.loc[
         current_date, available_assets
     ]
 
-    # Do not calculate performance if an asset
-    # receiving a positive weight has no return.
+    # Do not calculate a return if an allocated
+    # asset has a missing observation.
     if next_returns.isna().any():
         continue
 
-    # Calculate portfolio return
     portfolio_return = np.dot(
         final_weights,
         next_returns.values
     )
 
-    # Store results
     optimized_weights.append(weight_series)
 
     dates.append(current_date)
@@ -430,12 +500,10 @@ for i in range(12, len(df)):
 if len(optimized_weights) == 0:
 
     st.error(
-        "No valid portfolio weights could be generated. "
-        "Check ETF data availability."
+        "No valid portfolio weights were generated."
     )
 
     st.stop()
-
 
 weights_df = pd.DataFrame(
     optimized_weights,
@@ -455,7 +523,6 @@ portfolio_returns = pd.Series(
     name="Portfolio_Return"
 )
 
-# Align comparative returns
 comparative_returns = returns.reindex(
     portfolio_returns.index
 ).copy()
@@ -534,6 +601,48 @@ st.line_chart(
 
 
 # ============================================
+# OPTIMIZATION DIAGNOSTICS
+# ============================================
+
+st.subheader("Latest Portfolio Allocation")
+
+st.dataframe(
+    weights_df.tail(12).style.format("{:.2%}")
+)
+
+st.subheader("Average Portfolio Allocation")
+
+st.dataframe(
+    weights_df.mean().to_frame(
+        "Average Weight"
+    ).style.format("{:.2%}")
+)
+
+
+# ============================================
+# LATEST 12-MONTH RETURN AND RISK
+# ============================================
+
+st.subheader("Latest 12-Month Asset Statistics")
+
+latest_training = df.iloc[-LOOKBACK:][list_indices]
+
+latest_stats = pd.DataFrame({
+    "Mean Monthly Return": latest_training.mean(),
+    "Downside Deviation": latest_training.clip(upper=0).abs().pow(2).mean().pow(0.5),
+    "Observations": latest_training.count()
+})
+
+st.dataframe(
+    latest_stats.style.format({
+        "Mean Monthly Return": "{:.2%}",
+        "Downside Deviation": "{:.2%}",
+        "Observations": "{:.0f}"
+    })
+)
+
+
+# ============================================
 # MARKET REGIME INFORMATION
 # ============================================
 
@@ -542,12 +651,12 @@ st.subheader("Market Regime Information")
 st.write("Bull regime:", bull_regime)
 st.write("Bear regime:", bear_regime)
 
-st.write("Transition Probability Matrix:")
-
 regime_labels = [
     "Bull" if i == bull_regime else "Bear"
-    for i in range(2)
+    for i in range(N_REGIMES)
 ]
+
+st.write("Transition Probability Matrix")
 
 st.dataframe(
     pd.DataFrame(
@@ -564,7 +673,7 @@ st.dataframe(
 
 st.subheader("Current Market Regime Probabilities")
 
-latest_probabilities = regime_probabilities[-1]
+latest_probabilities = filtered_probabilities[-1]
 
 st.write(
     f"Bull probability: "
@@ -578,24 +687,36 @@ st.write(
 
 
 # ============================================
-# CURRENT ASSET ELIGIBILITY
+# ETF ELIGIBILITY
 # ============================================
 
 st.subheader("ETF Eligibility")
 
-latest_weights = weights_df.iloc[-1]
-
 for asset in list_indices:
 
-    if latest_weights[asset] > 0:
+    weight = current_weights[asset]
+
+    if weight > 0:
 
         st.write(
-            f" {asset}: Included "
-            f"({latest_weights[asset]:.2%})"
+            f"{asset}: Included ({weight:.2%})"
         )
 
     else:
 
         st.write(
-            f" {asset}: Not currently allocated"
+            f"{asset}: Currently 0% allocated"
         )
+
+
+# ============================================
+# MODEL PARAMETERS
+# ============================================
+
+st.subheader("Model Parameters")
+
+st.write("Rolling lookback:", LOOKBACK, "months")
+st.write("Sortino downside penalty (gamma):", GAMMA)
+st.write("Number of HMM regimes:", N_REGIMES)
+st.write("Individual ETF maximum weight: None")
+st.write("Individual ETF minimum weight: 0%")
