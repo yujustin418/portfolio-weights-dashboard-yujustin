@@ -12,6 +12,7 @@ import plotly.express as px
 etfs = {
     "iShares Core S&P 500 UCITS ETF USD (Acc)": "CSPX.L",
     "ABF Singapore Bond Index Fd": "A35.SI",
+    "Vanguard FTSE All-World Ex-U.S. UCITS ETF USD Acc": "VXUS.L"
 }
 
 tickers = list(etfs.values())
