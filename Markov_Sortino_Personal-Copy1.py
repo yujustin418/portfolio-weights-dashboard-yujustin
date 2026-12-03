@@ -23,47 +23,61 @@ etfs = {
     "Vanguard FTSE All-World Ex-U.S. UCITS ETF USD Acc": "VXUS.L"
 }
 
-tickers = list(etfs.values())
 list_indices = list(etfs.keys())
 
 
 # ============================================
-# PARAMETERS
+# MODEL PARAMETERS
 # ============================================
 
 LOOKBACK = 12
 GAMMA = 1.0
 N_REGIMES = 2
 
-# No individual ETF allocation caps.
-# No minimum ETF allocations.
-# No short selling.
+# Allocation constraints:
+# Total weights = 100%
+# No short selling
+# No individual maximum weight
+# No individual minimum weight above 0%
 
 
 # ============================================
 # DOWNLOAD ETF DATA
 # ============================================
 
-data = yf.download(
-    tickers,
-    period="15y",
-    interval="1d",
-    auto_adjust=True,
-    progress=False
-)
+etf_prices = {}
 
-monthly = data["Close"].resample("ME").last()
+for asset_name, ticker in etfs.items():
 
-monthly = monthly.rename(columns={
-    "CSPX.L": "iShares Core S&P 500 UCITS ETF USD (Acc)",
-    "A35.SI": "ABF Singapore Bond Index Fd",
-    "VXUS.L": "Vanguard FTSE All-World Ex-U.S. UCITS ETF USD Acc"
-})
+    downloaded = yf.download(
+        ticker,
+        period="15y",
+        interval="1d",
+        auto_adjust=True,
+        progress=False
+    )
+
+    if downloaded.empty:
+        st.error(f"Unable to download {ticker}")
+        st.stop()
+
+    close_prices = downloaded["Close"]
+
+    if isinstance(close_prices, pd.DataFrame):
+        close_prices = close_prices.iloc[:, 0]
+
+    monthly_prices = close_prices.resample("ME").last()
+
+    # Explicit ETF-to-column assignment
+    etf_prices[asset_name] = monthly_prices
+
+
+# Combine ETF prices
+monthly = pd.DataFrame(etf_prices)
 
 monthly = monthly.reindex(columns=list_indices)
 
-# Fill missing monthly prices only after an ETF's
-# first available price.
+# Forward-fill monthly prices
 monthly = monthly.ffill()
 
 # Calculate monthly returns
@@ -73,9 +87,42 @@ returns = returns.replace(
     [np.inf, -np.inf], np.nan
 )
 
-# Retain historical observations even if VXUS
-# does not yet have available data.
+# Retain observations where at least one ETF exists
 returns = returns.dropna(how="all")
+
+
+# ============================================
+# ETF DATA VERIFICATION
+# ============================================
+
+st.subheader("ETF Data Verification")
+
+verification = pd.DataFrame({
+    "Ticker": [
+        etfs[name] for name in list_indices
+    ],
+    "Latest Monthly Price": [
+        monthly[name].dropna().iloc[-1]
+        if monthly[name].notna().any() else np.nan
+        for name in list_indices
+    ],
+    "Latest Monthly Return": [
+        returns[name].dropna().iloc[-1]
+        if returns[name].notna().any() else np.nan
+        for name in list_indices
+    ],
+    "Available Observations": [
+        returns[name].count()
+        for name in list_indices
+    ]
+}, index=list_indices)
+
+st.dataframe(
+    verification.style.format({
+        "Latest Monthly Price": "{:.4f}",
+        "Latest Monthly Return": "{:.2%}"
+    })
+)
 
 
 # ============================================
@@ -99,7 +146,7 @@ index_monthly = index_monthly.rename(columns={
 
 vix_spx_df = pd.DataFrame(index=index_monthly.index)
 
-# Log returns
+# Calculate log returns
 vix_spx_df["VIX_Returns"] = np.log(
     index_monthly["VIX"] /
     index_monthly["VIX"].shift(1)
@@ -128,6 +175,7 @@ df = df.replace(
     [np.inf, -np.inf], np.nan
 )
 
+# Only require valid market indicators
 df = df.dropna(
     subset=["VIX_Returns", "SPX_Returns"]
 )
@@ -136,28 +184,7 @@ if len(df) < 24:
     st.error("Insufficient historical data for HMM.")
     st.stop()
 
-
-# ============================================
-# DATA AVAILABILITY
-# ============================================
-
-st.subheader("Historical Data Availability")
-
-availability = pd.DataFrame({
-    "Available Returns": returns.count(),
-    "First Available": [
-        returns[col].first_valid_index()
-        for col in list_indices
-    ],
-    "Latest Available": [
-        returns[col].last_valid_index()
-        for col in list_indices
-    ]
-}, index=list_indices)
-
-st.dataframe(availability)
-
-st.write("HMM observations:", len(df))
+st.write("Total HMM observations:", len(df))
 
 
 # ============================================
@@ -243,13 +270,11 @@ def calculate_filtered_probabilities(model, X):
 
     for i in range(len(X)):
 
-        # Predict current state using previous state
         if posterior is None:
             prior = model.startprob_.copy()
         else:
             prior = posterior @ model.transmat_
 
-        # Calculate current observation likelihood
         log_likelihood = log_emissions[i]
 
         likelihood = np.exp(
@@ -275,13 +300,12 @@ filtered_probabilities = calculate_filtered_probabilities(
     features_scaled
 )
 
-# Assign regime based on filtered probabilities
 df["Regime"] = np.argmax(
     filtered_probabilities,
     axis=1
 )
 
-# Identify bull and bear states
+# Identify bull and bear regimes
 regime_spx_returns = df.groupby("Regime")["SPX_Returns"].mean()
 
 bull_regime = regime_spx_returns.idxmax()
@@ -304,15 +328,12 @@ def optimize_sortino(
 
     mu = historical_returns.mean().values
 
-    # Expected portfolio return
     portfolio_return = mu @ w
 
-    # Historical portfolio returns
     historical_portfolio_returns = (
         historical_returns.values @ w
     )
 
-    # Downside deviation
     downside_returns = cp.pos(
         target - historical_portfolio_returns
     )
@@ -322,15 +343,11 @@ def optimize_sortino(
         / np.sqrt(len(historical_returns))
     )
 
-    # Return minus downside risk
     objective = cp.Maximize(
         portfolio_return - gamma * downside_risk
     )
 
-    # ========================================
-    # UNRESTRICTED ASSET ALLOCATION
-    # ========================================
-
+    # NO INDIVIDUAL ETF WEIGHT CAPS
     constraints = [
         cp.sum(w) == 1,
         w >= 0
@@ -365,7 +382,7 @@ def optimize_sortino(
     except cp.error.SolverError:
         pass
 
-    # Equal-weight fallback if optimization fails
+    # Equal-weight fallback
     return np.ones(n) / n
 
 
@@ -384,7 +401,7 @@ for i in range(LOOKBACK, len(df)):
 
     asset_history = training_data[list_indices]
 
-    # Include only assets with 12 valid monthly returns
+    # Only include ETFs with 12 valid returns
     available_assets = asset_history.columns[
         asset_history.notna().sum() >= LOOKBACK
     ]
@@ -400,7 +417,7 @@ for i in range(LOOKBACK, len(df)):
         continue
 
     # ========================================
-    # SEPARATE MARKET REGIMES
+    # BULL AND BEAR DATA
     # ========================================
 
     historical_regimes = training_data.loc[
@@ -415,32 +432,20 @@ for i in range(LOOKBACK, len(df)):
         historical_regimes == bear_regime
     ]
 
-    # ========================================
-    # BULL OPTIMIZATION
-    # ========================================
-
+    # Bull optimization
     if len(bull_data) >= 3:
-
         weights_bull = optimize_sortino(bull_data)
-
     else:
-
         weights_bull = optimize_sortino(rolling_data)
 
-    # ========================================
-    # BEAR OPTIMIZATION
-    # ========================================
-
+    # Bear optimization
     if len(bear_data) >= 3:
-
         weights_bear = optimize_sortino(bear_data)
-
     else:
-
         weights_bear = optimize_sortino(rolling_data)
 
     # ========================================
-    # REGIME PROBABILITY WEIGHTING
+    # REGIME PROBABILITIES
     # ========================================
 
     regime_probs = filtered_probabilities[i-1]
@@ -456,18 +461,29 @@ for i in range(LOOKBACK, len(df)):
     final_weights /= final_weights.sum()
 
     # ========================================
-    # RESTORE FULL ETF LIST
+    # EXPLICIT ETF WEIGHT MAPPING
     # ========================================
 
     weight_series = pd.Series(
         0.0,
-        index=list_indices
+        index=list_indices,
+        dtype=float
     )
 
-    weight_series.loc[available_assets] = final_weights
+    for asset_name, asset_weight in zip(
+        available_assets,
+        final_weights
+    ):
+
+        weight_series.loc[asset_name] = asset_weight
+
+    if not np.isclose(weight_series.sum(), 1.0):
+        raise ValueError(
+            "Portfolio weights do not sum to 100%"
+        )
 
     # ========================================
-    # APPLY TO FOLLOWING MONTH'S RETURNS
+    # APPLY WEIGHTS TO NEXT MONTH
     # ========================================
 
     current_date = df.index[i]
@@ -476,8 +492,6 @@ for i in range(LOOKBACK, len(df)):
         current_date, available_assets
     ]
 
-    # Do not calculate a return if an allocated
-    # asset has a missing observation.
     if next_returns.isna().any():
         continue
 
@@ -499,10 +513,7 @@ for i in range(LOOKBACK, len(df)):
 
 if len(optimized_weights) == 0:
 
-    st.error(
-        "No valid portfolio weights were generated."
-    )
-
+    st.error("No valid portfolio weights generated.")
     st.stop()
 
 weights_df = pd.DataFrame(
@@ -536,7 +547,7 @@ cumulative_returns = (
     1 + comparative_returns
 ).cumprod() - 1
 
-# 12-month moving average
+# 12-month moving average returns
 moving_avg_12_m_returns = (
     comparative_returns.rolling(
         window=12
@@ -573,6 +584,35 @@ st.plotly_chart(
 
 
 # ============================================
+# VERIFY PORTFOLIO MAPPING
+# ============================================
+
+st.subheader("Portfolio Allocation Verification")
+
+allocation_check = pd.DataFrame({
+    "ETF": list_indices,
+    "Ticker": [
+        etfs[name] for name in list_indices
+    ],
+    "Latest Weight": [
+        current_weights[name]
+        for name in list_indices
+    ]
+})
+
+st.dataframe(
+    allocation_check.style.format({
+        "Latest Weight": "{:.2%}"
+    })
+)
+
+st.write(
+    "Total allocation:",
+    f"{current_weights.sum():.2%}"
+)
+
+
+# ============================================
 # CUMULATIVE RETURNS
 # ============================================
 
@@ -604,7 +644,7 @@ st.line_chart(
 # OPTIMIZATION DIAGNOSTICS
 # ============================================
 
-st.subheader("Latest Portfolio Allocation")
+st.subheader("Latest Portfolio Allocations")
 
 st.dataframe(
     weights_df.tail(12).style.format("{:.2%}")
@@ -620,7 +660,7 @@ st.dataframe(
 
 
 # ============================================
-# LATEST 12-MONTH RETURN AND RISK
+# LATEST ASSET STATISTICS
 # ============================================
 
 st.subheader("Latest 12-Month Asset Statistics")
@@ -629,7 +669,12 @@ latest_training = df.iloc[-LOOKBACK:][list_indices]
 
 latest_stats = pd.DataFrame({
     "Mean Monthly Return": latest_training.mean(),
-    "Downside Deviation": latest_training.clip(upper=0).abs().pow(2).mean().pow(0.5),
+    "Downside Deviation": (
+        latest_training.clip(upper=0)
+        .pow(2)
+        .mean()
+        .pow(0.5)
+    ),
     "Observations": latest_training.count()
 })
 
@@ -716,7 +761,7 @@ for asset in list_indices:
 st.subheader("Model Parameters")
 
 st.write("Rolling lookback:", LOOKBACK, "months")
-st.write("Sortino downside penalty (gamma):", GAMMA)
+st.write("Sortino penalty (gamma):", GAMMA)
 st.write("Number of HMM regimes:", N_REGIMES)
 st.write("Individual ETF maximum weight: None")
 st.write("Individual ETF minimum weight: 0%")
