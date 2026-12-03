@@ -32,7 +32,10 @@ data = yf.download(
 monthly = data["Close"].resample("ME").last()
 
 # Rename columns
-monthly.columns = etfs.keys()
+monthly = monthly.rename(columns={
+    "CSPX.L": "iShares Core S&P 500 UCITS ETF USD (Acc)",
+    "A35.SI": "ABF Singapore Bond Index Fd"
+})
 
 
 # Calculate monthly price returns
