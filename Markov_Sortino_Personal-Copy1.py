@@ -35,8 +35,6 @@ monthly = data["Close"].resample("ME").last()
 monthly.columns = etfs.keys()
 
 
-
-
 # Calculate monthly price returns
 returns = monthly.pct_change().dropna()
 
