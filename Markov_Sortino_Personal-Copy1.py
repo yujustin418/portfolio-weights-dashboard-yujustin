@@ -1,13 +1,21 @@
-## Import necessary libraries
+
+# ============================================
+# IMPORT LIBRARIES
+# ============================================
+
 import numpy as np
 import pandas as pd
 from hmmlearn.hmm import GaussianHMM
 from sklearn.preprocessing import StandardScaler
 import cvxpy as cp
 import yfinance as yf
-import matplotlib.pyplot as plt
 import streamlit as st
 import plotly.express as px
+
+
+# ============================================
+# ETF DEFINITIONS
+# ============================================
 
 etfs = {
     "iShares Core S&P 500 UCITS ETF USD (Acc)": "CSPX.L",
@@ -16,12 +24,13 @@ etfs = {
 }
 
 tickers = list(etfs.values())
+list_indices = list(etfs.keys())
 
-# ---------------------------------------
-# ETFs
-# ---------------------------------------
 
-# Download data
+# ============================================
+# DOWNLOAD ETF DATA
+# ============================================
+
 data = yf.download(
     tickers,
     period="15y",
@@ -29,170 +38,465 @@ data = yf.download(
     progress=False
 )
 
-# Get the actual closing prices
 monthly = data["Close"].resample("ME").last()
 
-# Rename columns
 monthly = monthly.rename(columns={
     "CSPX.L": "iShares Core S&P 500 UCITS ETF USD (Acc)",
     "A35.SI": "ABF Singapore Bond Index Fd",
     "VXUS.L": "Vanguard FTSE All-World Ex-U.S. UCITS ETF USD Acc"
 })
 
-# Calculate monthly price returns
-returns = monthly.pct_change().dropna()
+# Require all three ETFs for portfolio optimization
+monthly = monthly.reindex(columns=list_indices)
 
-# Define index tickers
+# Calculate monthly returns
+returns = monthly.pct_change(fill_method=None)
+
+# Remove periods with missing asset prices
+returns = returns.dropna(how="any")
+
+
+# ============================================
+# DOWNLOAD MARKET INDEX DATA
+# ============================================
+
 index_tickers = {
     "VIX": "^VIX",
     "SPX": "^GSPC"
 }
 
-# Step 1: Download daily closes for all tickers
-index_data = yf.download(list(index_tickers.values()), period="15y")['Close']
+index_data = yf.download(
+    list(index_tickers.values()),
+    period="15y",
+    auto_adjust=False,
+    progress=False
+)["Close"]
 
-# Step 2: Resample to calendar month-end
-index_monthly = index_data.resample('ME').last()
+index_monthly = index_data.resample("ME").last()
 
-# Step 3: Rename columns to friendly names
-index_monthly.columns = index_tickers.keys()
+index_monthly = index_monthly.rename(columns={
+    "^VIX": "VIX",
+    "^GSPC": "SPX"
+})
 
-# Step 4: Calculate log returns
-vix_spx_df = index_monthly.copy()
-vix_spx_df['VIX_Returns'] = np.log(vix_spx_df['VIX'] / vix_spx_df['VIX'].shift(1))
-vix_spx_df['SPX_Returns'] = np.log(vix_spx_df['SPX'] / vix_spx_df['SPX'].shift(1))
+# Calculate log returns
+vix_spx_df = pd.DataFrame(index=index_monthly.index)
 
-# Drop the first row which has NaN returns
-vix_spx_df = vix_spx_df.dropna()
+vix_spx_df["VIX_Returns"] = np.log(
+    index_monthly["VIX"] / index_monthly["VIX"].shift(1)
+)
 
-# Load dataset
-df = returns
-df = df.join(vix_spx_df[['VIX_Returns', 'SPX_Returns']], how='left')
+vix_spx_df["SPX_Returns"] = np.log(
+    index_monthly["SPX"] / index_monthly["SPX"].shift(1)
+)
 
-# Drop initial periods where VIX and SPX returns are missing
-df = df.dropna(subset=['VIX_Returns', 'SPX_Returns'])
+vix_spx_df = vix_spx_df.replace(
+    [np.inf, -np.inf], np.nan
+).dropna()
 
-list_indices=list(etfs.keys())
 
-return_cols = [col for col in list_indices]
+# ============================================
+# COMBINE DATASETS
+# ============================================
 
-# Standardize VIX and SPX returns for use in Hidden Markov Model (HMM)
+df = returns.join(
+    vix_spx_df[["VIX_Returns", "SPX_Returns"]],
+    how="inner"
+)
+
+df = df.replace(
+    [np.inf, -np.inf], np.nan
+).dropna()
+
+if len(df) < 24:
+    st.error("Insufficient historical data for HMM and rolling optimization.")
+    st.stop()
+
+
+# ============================================
+# HIDDEN MARKOV MODEL
+# ============================================
+
 scaler = StandardScaler()
-features_scaled = scaler.fit_transform(df[['VIX_Returns', 'SPX_Returns']])
 
-# Fit Hidden Markov Model (HMM) with 2 regimes (bull & bear markets)
-# 0 is bull and 1 is bear
+features_scaled = scaler.fit_transform(
+    df[["VIX_Returns", "SPX_Returns"]]
+)
+
 n_regimes = 2
-hmm = GaussianHMM(n_components=n_regimes, covariance_type="full", n_iter=1000)
-hmm.fit(features_scaled)
 
-# Predict market regime for each time period
-df['Regime'] = hmm.predict(features_scaled)
+best_hmm = None
+best_score = -np.inf
 
-# Extract transition probability matrix from the trained HMM
+# Multiple initialisations to improve stability
+for seed in range(10):
+
+    model = GaussianHMM(
+        n_components=n_regimes,
+        covariance_type="diag",
+        n_iter=1000,
+        tol=1e-4,
+        min_covar=1e-3,
+        random_state=seed,
+        init_params="stmc",
+        params="stmc"
+    )
+
+    try:
+        model.fit(features_scaled)
+
+        transition_matrix = model.transmat_
+
+        # Validate transition probabilities
+        if not np.all(np.isfinite(transition_matrix)):
+            continue
+
+        if np.any(transition_matrix < 0):
+            continue
+
+        if not np.allclose(
+            transition_matrix.sum(axis=1),
+            1.0,
+            atol=1e-5
+        ):
+            continue
+
+        if not np.all(np.isfinite(model.means_)):
+            continue
+
+        score = model.score(features_scaled)
+
+        if np.isfinite(score) and score > best_score:
+            best_score = score
+            best_hmm = model
+
+    except (ValueError, FloatingPointError):
+        continue
+
+if best_hmm is None:
+    st.error(
+        "HMM could not produce a valid model. "
+        "Try adjusting the model parameters or checking the input data."
+    )
+    st.stop()
+
+hmm = best_hmm
+
+# Identify regimes
+df["Regime"] = hmm.predict(features_scaled)
+
+# Obtain smoothed regime probabilities
+# Note: predict_proba uses the entire sample, including future observations.
+# We use filtered probabilities below for portfolio decisions instead.
+regime_probabilities = hmm.predict_proba(features_scaled)
+
+# Identify bull and bear states using average SPX returns
+regime_spx_returns = df.groupby("Regime")["SPX_Returns"].mean()
+
+bull_regime = regime_spx_returns.idxmax()
+bear_regime = regime_spx_returns.idxmin()
+
 trans_mat = hmm.transmat_
 
-# Function to compute downside risk (for Sortino ratio optimization)
-def calculate_downside_risk(returns, target=0):
-    """
-    Computes the downside deviation, which measures risk based only on negative deviations.
-    - `returns`: Portfolio returns.
-    - `target`: Minimum acceptable return (default is 0).
-    """
-    downside_returns = cp.maximum(target - returns, 0)  # Only negative deviations
-    count = np.prod(downside_returns.shape)  # Total number of observations
-    downside_deviation = cp.norm(downside_returns, 2) / cp.sqrt(count)  # L2 norm
-    return downside_deviation
 
-# Function to optimize portfolio using Sortino ratio
-def optimize_sortino(mu, Sigma, gamma=1.0, fundamentals=None):
-    n = len(mu)
+# ============================================
+# SORTINO OPTIMIZATION
+# ============================================
+
+def optimize_sortino(
+    historical_returns,
+    gamma=1.0,
+    target=0.0
+):
+
+    n = historical_returns.shape[1]
+
     w = cp.Variable(n)
 
-    ret = mu.T @ w
-    risk = calculate_downside_risk(ret)
-    objective = cp.Maximize(ret - gamma * risk)
+    mu = historical_returns.mean().values
+
+    # Expected portfolio return
+    portfolio_return = mu @ w
+
+    # Historical portfolio returns
+    historical_portfolio_returns = (
+        historical_returns.values @ w
+    )
+
+    # Downside deviation
+    downside_returns = cp.pos(
+        target - historical_portfolio_returns
+    )
+
+    downside_risk = (
+        cp.norm(downside_returns, 2)
+        / np.sqrt(len(historical_returns))
+    )
+
+    objective = cp.Maximize(
+        portfolio_return - gamma * downside_risk
+    )
 
     constraints = [
         cp.sum(w) == 1,
         w >= 0
     ]
 
-    prob = cp.Problem(cp.Maximize(ret - gamma*risk), constraints)
-    prob.solve(solver=cp.SCS)
-    return w.value if w.value is not None else np.zeros(n)
+    problem = cp.Problem(objective, constraints)
 
-# Rolling 12-Month Optimization Process
+    try:
+        problem.solve(
+            solver=cp.SCS,
+            max_iters=10000,
+            eps=1e-6
+        )
+
+        if w.value is not None:
+            result = np.maximum(w.value, 0)
+
+            if result.sum() > 0:
+                return result / result.sum()
+
+    except cp.error.SolverError:
+        pass
+
+    # Equal-weight fallback
+    return np.ones(n) / n
+
+
+# ============================================
+# FILTERED HMM PROBABILITIES
+# ============================================
+
+# Calculate probabilities using observations available
+# up to each individual month, rather than future observations.
+
+def calculate_filtered_probabilities(model, X):
+
+    probabilities = []
+
+    alpha = model.startprob_.copy()
+
+    for observation in X:
+
+        emission_logprob = model._compute_log_likelihood(
+            observation.reshape(1, -1)
+        )[0]
+
+        # Numerical stabilization
+        emission_logprob -= np.max(emission_logprob)
+
+        emission_prob = np.exp(emission_logprob)
+
+        alpha = (
+            alpha @ model.transmat_
+        ) * emission_prob
+
+        total = alpha.sum()
+
+        if total <= 0 or not np.isfinite(total):
+            alpha = model.startprob_.copy()
+        else:
+            alpha /= total
+
+        probabilities.append(alpha.copy())
+
+    return np.asarray(probabilities)
+
+
+filtered_probabilities = calculate_filtered_probabilities(
+    hmm,
+    features_scaled
+)
+
+
+# ============================================
+# ROLLING 12-MONTH OPTIMIZATION
+# ============================================
+
 optimized_weights = []
 dates = []
 
-for i in range(12, len(df)):  # Start after 12 months to ensure sufficient data
-    end_date = df.index[i]  # Current end date for the rolling window
-    start_date = df.index[i - 12]  # Start date (12 months prior)
+for i in range(12, len(df)):
 
-    # Extract rolling 12-month returns data, removing any columns with missing values
-    rolling_data = df.loc[start_date:end_date, return_cols].dropna(axis=1)
+    # Historical observations available up to previous month
+    training_data = df.iloc[i-12:i]
 
-    # Ensure all assets have weights (missing assets get weight 0)
-    available_assets = rolling_data.columns
-    mu = rolling_data.mean().values  # Mean returns for available assets
-    Sigma = rolling_data.cov().values  # Covariance matrix
+    # Extract historical ETF returns
+    rolling_data = training_data[list_indices].dropna()
 
-    # Optimize portfolio separately for bear and bull regimes
-    weights_bear = optimize_sortino(mu, Sigma) if len(available_assets) > 0 else np.zeros(len(available_assets))
-    weights_bull = optimize_sortino(mu, Sigma) if len(available_assets) > 0 else np.zeros(len(available_assets))
+    if len(rolling_data) < 6:
+        continue
 
-    # Obtain regime probabilities for the current period
-    regime_probs = hmm.predict_proba(features_scaled)[i]  
+    # Separate observations by historical market regime
+    bear_data = rolling_data.loc[
+        training_data.loc[
+            rolling_data.index, "Regime"
+        ] == bear_regime
+    ]
 
-    # Compute final portfolio weights using a weighted sum based on regime probabilities
-    final_weights = regime_probs[1] * weights_bear + regime_probs[0] * weights_bull
+    bull_data = rolling_data.loc[
+        training_data.loc[
+            rolling_data.index, "Regime"
+        ] == bull_regime
+    ]
 
-    # Store results
+    # Optimize bull portfolio
+    if len(bull_data) >= 3:
+        weights_bull = optimize_sortino(bull_data)
+    else:
+        weights_bull = optimize_sortino(rolling_data)
+
+    # Optimize bear portfolio
+    if len(bear_data) >= 3:
+        weights_bear = optimize_sortino(bear_data)
+    else:
+        weights_bear = optimize_sortino(rolling_data)
+
+    # Current filtered regime probabilities
+    regime_probs = filtered_probabilities[i-1]
+
+    bull_probability = regime_probs[bull_regime]
+    bear_probability = regime_probs[bear_regime]
+
+    # Probability-weighted portfolio allocation
+    final_weights = (
+        bull_probability * weights_bull
+        + bear_probability * weights_bear
+    )
+
+    final_weights /= final_weights.sum()
+
     weight_series = pd.Series(
         final_weights,
-        index=available_assets,
-        dtype=float
-    ).reindex(return_cols, fill_value=0.0)
-    optimized_weights.append(weight_series)
-    dates.append(end_date)  # Append corresponding date
+        index=list_indices
+    )
 
-# Create final dataframe with optimized weights
-weights_df = pd.DataFrame(optimized_weights, index=dates)
+    optimized_weights.append(weight_series)
+
+    # Weights are calculated at the end of the previous month
+    # and applied to the next month's returns.
+    dates.append(df.index[i])
+
+
+# ============================================
+# CREATE WEIGHTS DATAFRAME
+# ============================================
+
+weights_df = pd.DataFrame(
+    optimized_weights,
+    index=dates
+)
+
 weights_df.index.name = "DATE"
 
-intermediary_portfolio_returns = weights_df * returns.iloc[12-len(returns):-1]
-intermediary_portfolio_returns = intermediary_portfolio_returns.dropna()
 
-intermediary_portfolio_returns["Portfolio Return"] = intermediary_portfolio_returns.sum(axis=1)
+# ============================================
+# PORTFOLIO PERFORMANCE
+# ============================================
 
-portfolio_returns = intermediary_portfolio_returns["Portfolio Return"]
+# Align weights with the returns they are applied to
+aligned_returns = returns.reindex(weights_df.index)
 
-comparative_returns = returns.iloc[12:-1]
+intermediary_portfolio_returns = (
+    weights_df * aligned_returns
+)
+
+intermediary_portfolio_returns["Portfolio Return"] = (
+    intermediary_portfolio_returns.sum(axis=1)
+)
+
+portfolio_returns = (
+    intermediary_portfolio_returns["Portfolio Return"]
+)
+
+# Comparative asset returns
+comparative_returns = aligned_returns.copy()
+
 comparative_returns["Portfolio_Return"] = portfolio_returns
-comparative_returns = comparative_returns / 100
-cumulative_returns = (1 + comparative_returns).cumprod() - 1
 
-moving_avg_12_m_returns = comparative_returns.rolling(window = 12).mean()
-moving_avg_12_m_returns = moving_avg_12_m_returns.dropna()
+# Cumulative performance
+cumulative_returns = (
+    1 + comparative_returns
+).cumprod() - 1
 
-# 1. Show final row of current month weights as a pie chart
+# 12-month rolling average monthly returns
+moving_avg_12_m_returns = (
+    comparative_returns.rolling(window=12).mean()
+).dropna()
+
+
+# ============================================
+# STREAMLIT DASHBOARD
+# ============================================
+
+st.title("Personal Portfolio Optimization Dashboard")
+
+# Current portfolio weights
 st.subheader("Current Month Portfolio Weights")
+
 current_weights = weights_df.iloc[-1]
 
 fig_pie = px.pie(
     names=current_weights.index,
     values=current_weights.values,
     title="Portfolio Weights",
-    hole=0.3  # donut style, set to 0 if you want full pie
+    hole=0.3
 )
 
-st.plotly_chart(fig_pie, use_container_width=True)
+st.plotly_chart(
+    fig_pie,
+    use_container_width=True
+)
 
-# 2. Plot cumulative returns (line chart)
+
+# Cumulative returns
 st.subheader("Cumulative Returns: Portfolio vs Assets")
-st.line_chart(cumulative_returns, use_container_width=True)
 
-# 3. Plot 12-month moving average returns (line chart)
-st.subheader("12-Month Moving Average Returns: Portfolio vs Assets")
-st.line_chart(moving_avg_12_m_returns, use_container_width=True)
+st.line_chart(
+    cumulative_returns,
+    use_container_width=True
+)
+
+
+# 12-month moving average returns
+st.subheader(
+    "12-Month Moving Average Returns: Portfolio vs Assets"
+)
+
+st.line_chart(
+    moving_avg_12_m_returns,
+    use_container_width=True
+)
+
+
+# ============================================
+# ADDITIONAL MODEL INFORMATION
+# ============================================
+
+st.subheader("Market Regime Information")
+
+st.write("Bull regime:", bull_regime)
+st.write("Bear regime:", bear_regime)
+
+st.write("Transition Probability Matrix:")
+
+st.dataframe(
+    pd.DataFrame(
+        trans_mat,
+        index=["Bull" if i == bull_regime else "Bear" for i in range(2)],
+        columns=["Bull" if i == bull_regime else "Bear" for i in range(2)]
+    )
+)
+
+st.subheader("Current Market Regime Probabilities")
+
+latest_probabilities = filtered_probabilities[-1]
+
+st.write(
+    f"Bull probability: {latest_probabilities[bull_regime]:.2%}"
+)
+
+st.write(
+    f"Bear probability: {latest_probabilities[bear_regime]:.2%}"
+)
